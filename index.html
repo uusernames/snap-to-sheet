@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Snap to Sheet</title>
+<style>
+:root{--bg:#f3f7f4;--card:#fff;--ink:#14261d;--line:#c5d6cb;--go:#146c43;--on:#fff;color-scheme:light;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1a14;--card:#17261d;--ink:#e6f0ea;--line:#32493b;--go:#5fd096;--on:#08130d;color-scheme:dark}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:40rem;margin:auto;padding:1rem}
+h1{font-size:1.6rem;margin:.2rem 0}
+.btn{display:block;width:100%;box-sizing:border-box;margin:.6rem 0;padding:.9rem;border-radius:10px;border:2px solid var(--go);background:var(--go);color:var(--on);font:600 1rem system-ui;text-align:center;cursor:pointer}
+.alt{background:transparent;color:var(--go)}
+.btn.off{opacity:.45;pointer-events:none}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+label:focus-within,button:focus-visible{outline:3px solid var(--ink)}
+img{max-width:100%;max-height:40vh;display:block;margin:auto;border-radius:8px}
+#wrap{overflow-x:auto}
+table{border-collapse:collapse;background:var(--card);min-width:100%}
+td{border:1px solid var(--line);padding:.4rem .6rem;min-width:5rem}
+#status{min-height:1.5em}
+small,summary{opacity:.8}
+pre{white-space:pre-wrap;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.6rem;font-size:.8rem}
+[hidden]{display:none!important}
+</style>
+<main>
+<h1>Snap to Sheet</h1>
+<p>Photograph a PSA graded card slab to get its full name, card number, grade and cert number, then paste into Google Sheets. Everything runs on your device. Photos are never uploaded.</p>
+<label class="btn">Take photo<input type="file" accept="image/*" capture="environment" class="pick"></label>
+<label class="btn alt">Choose photos<input type="file" accept="image/*" class="pick" multiple></label>
+<img id="preview" alt="Your photo" hidden>
+<p id="status" role="status"></p>
+<div id="result" hidden>
+<p>Tap any cell to fix it. Always check the numbers against your photos.</p>
+<div id="wrap"><table id="grid"></table></div>
+<button class="btn" id="copy">Copy for Google Sheets</button>
+<button class="btn alt" id="clear">Clear all rows</button>
+<textarea id="manual" hidden rows="6" style="width:100%"></textarea>
+<details><summary>What the reader saw (last photo)</summary><pre id="raw"></pre></details>
+</div>
+<small>Works with PSA slabs only. Tip: fill the frame with the label, hold steady, and angle the slab to avoid glare. A sharp barcode gives the most reliable cert number.</small>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $=id=>document.getElementById(id), picks=[...document.querySelectorAll('.pick')];
+const say=t=>$('status').textContent=t;
+let worker;
+
+async function toCanvas(file){
+  const bmp=await createImageBitmap(file), k=Math.min(1,2200/Math.max(bmp.width,bmp.height));
+  const c=document.createElement('canvas');
+  c.width=Math.round(bmp.width*k); c.height=Math.round(bmp.height*k);
+  c.getContext('2d').drawImage(bmp,0,0,c.width,c.height);
+  return c;
+}
+
+async function readCode(canvas){
+  if(!('BarcodeDetector' in window))return '';
+  try{
+    const found=await new BarcodeDetector({formats:['qr_code','code_128']}).detect(canvas);
+    for(const f of found){const m=f.rawValue.match(/\d{7,10}/g); if(m)return m[m.length-1]}
+  }catch{}
+  return '';
+}
+
+// PSA label: three rows (set, card name, variety) on the left, lined up with #number, grade word and grade on the right. The cert number is under them.
+const WORDS={'GEM MT':'10','GEM MINT':'10','MINT':'9','NM-MT':'8','NM':'7','EX-MT':'6','EX':'5','VG-EX':'4','VG':'3','GOOD':'2','PR':'1'};
+const yc=w=>(w.bbox.y0+w.bbox.y1)/2, ht=w=>w.bbox.y1-w.bbox.y0;
+const txt=l=>l.map(w=>w.text).join(' ').trim();
+const CERT=/\d{7,10}$/;
+
+function toLines(ws){
+  const h=ws.map(ht).sort((a,b)=>a-b)[ws.length>>1]||20, out=[];
+  [...ws].sort((a,b)=>yc(a)-yc(b)).forEach(w=>{
+    const L=out.find(l=>Math.abs(l.yc-yc(w))<h*.6);
+    if(L){L.w.push(w);L.yc=(L.yc*(L.w.length-1)+yc(w))/L.w.length}else out.push({yc:yc(w),w:[w]});
+  });
+  return out.sort((a,b)=>a.yc-b.yc).map(l=>l.w.sort((a,b)=>a.bbox.x0-b.bbox.x0));
+}
+
+async function ocr(c,mode){
+  await worker.setParameters({tessedit_pageseg_mode:mode});
+  const ws=(await worker.recognize(c)).data.words||[];
+  return ws.filter(w=>/[A-Za-z0-9#]/.test(w.text)&&w.confidence>15);
+}
+
+// Cut out just the label strip and enlarge it, so the card art below is ignored.
+function cropLabel(c,ws){
+  const cert=ws.find(w=>CERT.test(w.text));
+  const a=cert||ws.find(w=>/^(GEM|MINT|NM-MT)$/i.test(w.text));
+  if(!a)return c;
+  const h=ht(a), top=Math.max(0,yc(a)-(cert?7:4)*h), bottom=Math.min(c.height,yc(a)+(cert?2:6)*h);
+  const k=Math.max(.5,Math.min(4,36/h,3000/c.width));
+  const o=document.createElement('canvas');
+  o.width=Math.round(c.width*k); o.height=Math.max(1,Math.round((bottom-top)*k));
+  o.getContext('2d').drawImage(c,0,top,c.width,bottom-top,0,0,o.width,o.height);
+  return o;
+}
+
+function parseLabel(ws,code){
+  const lines=toLines(ws);
+  let ci=-1;
+  lines.forEach((l,i)=>{if(CERT.test(txt(l).replace(/(\d) (?=\d)/g,'$1')))ci=i});
+  const certText=ci>=0?txt(lines[ci]).replace(/(\d) (?=\d)/g,'$1').match(CERT)[0]:'';
+  // The three rows above the cert number. Without a cert, start at the row with the year.
+  let rows;
+  if(ci>=0)rows=lines.slice(Math.max(0,ci-3),ci);
+  else{const i=lines.findIndex(l=>/\b(19|20)\d\d\b/.test(txt(l))); rows=i>=0?lines.slice(i,i+3):[]}
+  const all=rows.flat();
+  const L=Math.min(...all.map(w=>w.bbox.x0)), R=Math.max(...all.map(w=>w.bbox.x1));
+  // Split each row at the wide gap between the left and right columns.
+  const split=rows.map(r=>{
+    const i=r.findIndex((w,n)=>w.bbox.x0>L+.6*(R-L)&&(n===0||w.bbox.x0-r[n-1].bbox.x1>1.2*ht(w)));
+    return i<0?[txt(r),'']:[txt(r.slice(0,i)),txt(r.slice(i))];
+  });
+  const right=split.map(s=>s[1]);
+  const name=split.map(s=>s[0]).join(' ').replace(/[|_~]+/g,'').replace(/\s+/g,' ').trim();
+  const numM=(right.join(' ').match(/#\s*([A-Za-z0-9\/-]+)/)||[]);
+  const num=numM[1]?'#'+numM[1]:'';
+  let grade=right.slice(1).map(s=>(s.match(/(?:^|\s)(10|[1-9](\.5)?)$/)||[])[1]).filter(Boolean).pop()||'';
+  if(!grade){const word=right.join(' ').toUpperCase(); grade=WORDS[Object.keys(WORDS).find(k=>new RegExp('(^| )'+k+'( |$)').test(word))]||''}
+  return [name,num,grade,code||certText].map(v=>v||'[?]');
+}
+
+async function readSlab(c,code){
+  const first=await ocr(c,'11');
+  const label=cropLabel(c,first);
+  const ws=await ocr(label,'6');
+  let row=parseLabel(ws,code);
+  // If the close-up read missed something, fill it from the first read.
+  if(row.includes('[?]')){const back=parseLabel(first,code); row=row.map((v,i)=>v==='[?]'?back[i]:v)}
+  return {row,raw:toLines(ws).map(txt).join('\n')+(code?'\nQR/barcode: '+code:'')};
+}
+
+function render(row){
+  const tr=document.createElement('tr');
+  row.forEach(v=>{const td=document.createElement('td');td.contentEditable='true';td.textContent=v;tr.append(td)});
+  $('grid').append(tr); $('result').hidden=false;
+}
+
+picks.forEach(p=>p.onchange=async()=>{
+  const files=[...p.files]; p.value=''; if(!files.length)return;
+  $('manual').hidden=true;
+  document.querySelectorAll('label.btn').forEach(l=>l.classList.add('off'));
+  let failed=0;
+  try{
+    if(!worker){say('Loading the reader (first time only)…'); worker=await Tesseract.createWorker('eng')}
+    for(const [i,file] of files.entries()){
+      say('Reading photo '+(i+1)+' of '+files.length+'…');
+      let row=['[?]','[?]','[?]','[?]'];
+      try{
+        const c=await toCanvas(file);
+        $('preview').src=c.toDataURL('image/jpeg',.7); $('preview').hidden=false;
+        const code=await readCode(c);
+        const out=await readSlab(c,code);
+        $('raw').textContent=out.raw; row=out.row;
+        if(row.every(v=>v==='[?]'))failed++;
+      }catch{failed++}
+      render(row);
+    }
+    say(failed?'Done. '+failed+' photo(s) couldn’t be read and show [?].':'Done. Check the numbers against your photos.');
+  }catch{
+    say('Couldn’t load the reader. Check your internet connection and try again.');
+  }finally{document.querySelectorAll('label.btn').forEach(l=>l.classList.remove('off'))}
+});
+
+$('clear').onclick=()=>{$('grid').replaceChildren();$('result').hidden=$('preview').hidden=$('manual').hidden=true;say('Cleared.')};
+
+$('copy').onclick=async()=>{
+  // Tabs split columns, new lines split rows. A leading = + @ would run as a formula.
+  const tsv=[...$('grid').rows].map(r=>[...r.cells].map(c=>{
+    const v=c.textContent.replace(/[\t\r\n]+/g,' ');
+    return /^[=@]|^\+(?![\d\s().-]+$)/.test(v)?"'"+v:v;
+  }).join('\t')).join('\n');
+  try{await navigator.clipboard.writeText(tsv); say('Copied. In Sheets, tap a cell, then Paste.')}
+  catch{const m=$('manual');m.value=tsv;m.hidden=false;m.select();
+    say(document.execCommand('copy')?'Copied. In Sheets, tap a cell, then Paste.':'Press and hold the box below, then copy all of it.')}
+};
+</script>
+</html>
